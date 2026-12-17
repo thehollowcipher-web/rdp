@@ -1,0 +1,664 @@
+name: win 11 + tailscale + Download.bat script
+run-name: "v6 - Google Drive (single file)"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # لحفظ البيانات في branch اسمه rdp-data
+  actions: write    # لإعادة تشغيل الـ workflow تلقائيا
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      # المشروع الخاص لحفظ البيانات (غيّره إذا كان اسمه مختلفا)
+      DATA_REPO: marayam12/renexa-data
+      DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+      # إذا وُجد الـ secret باسم RCLONE_CONFIG نستخدم Google Drive للحفظ، وإلا نستخدم GitHub
+      # التخزين على Google Drive إذا وُجد السر RCLONE_CONFIG، وإلا على GitHub
+      USE_DRIVE: ${{ secrets.RCLONE_CONFIG != '' && '1' || '0' }}
+      # برامج تُثبَّت تلقائيا كل جلسة (أسماء حزم Chocolatey) مفصولة بفاصلة
+      APPS: "googlechrome,7zip,vlc,winrar,temurin21,minecraft-launcher,vscode"
+      # مجلدات إضافية تُحفظ (داخل C:\Users\Renexa). Apps = مجلد لبرامجك المحمولة
+      APP_DATA_FOLDERS: 'Apps,AppData\Roaming,AppData\Local\Programs,AppData\Local\Microsoft\Edge\User Data,.vscode,AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned,AppData\Roaming\Microsoft\Windows\Start Menu\Programs,AppData\Roaming\Microsoft\Windows\Themes,AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState'
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service -Name TermService -Force
+
+      - name: Enable Audio over RDP
+        continue-on-error: true
+        run: |
+          # تشغيل خدمات الصوت (معطلة افتراضيا على السيرفر)
+          foreach ($s in "AudioEndpointBuilder","Audiosrv") {
+              Set-Service -Name $s -StartupType Automatic
+              Start-Service -Name $s
+          }
+          # السماح بتحويل الصوت عبر RDP (تشغيل + ميكروفون)
+          $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $ts -Force | Out-Null
+          Set-ItemProperty -Path $ts -Name fDisableAudioCapture -Value 0 -Type DWord
+          Get-Service AudioEndpointBuilder, Audiosrv | Format-Table Name, Status
+
+      - name: Create RDP User
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $password = $env:RDP_PASSWORD
+          $password = "$password".Trim()
+          if (-not $password) { Write-Error "RDP_PASSWORD secret is empty"; exit 1 }
+          Write-Host "Password length: $($password.Length) characters"
+          if ($password.Length -lt 8 -or $password -notmatch '[A-Z]' -or $password -notmatch '[a-z]' -or $password -notmatch '[0-9!@#$%^&*._-]') {
+              Write-Error "Password too weak: use 8+ characters with upper-case, lower-case and a digit or symbol"; exit 1
+          }
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          if (-not (Get-LocalUser -Name "Renexa" -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name "Renexa" -Password $securePass -AccountNeverExpires
+          }
+          Set-LocalUser -Name "Renexa" -FullName "Renexa"
+          Add-LocalGroupMember -Group "Administrators" -Member "Renexa"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Renexa"
+
+          if (-not (Get-LocalUser -Name "Renexa")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        timeout-minutes: 4
+        run: |
+          Start-Service Tailscale -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+          if (-not "${{ secrets.TAILSCALE_AUTHKEY }}") { Write-Error "TAILSCALE_AUTHKEY secret is empty"; exit 1 }
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTHKEY }} --hostname=Renexa --unattended --accept-dns=false --timeout=90s 2>&1 | Write-Host
+
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Host "=== DIAGNOSTICS ==="
+              Get-Service Tailscale | Format-List Name, Status
+              & "$env:ProgramFiles\Tailscale\tailscale.exe" status 2>&1 | Write-Host
+              & "$env:ProgramFiles\Tailscale\tailscale.exe" version 2>&1 | Write-Host
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Install apps (Chocolatey)
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          foreach ($a in ($env:APPS -split ',')) {
+              if ($a) { choco install $a -y --no-progress --execution-timeout=420 }
+          }
+
+      - name: Install Mesa (software OpenGL - fake GPU)
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory C:\Mesa\dl -Force | Out-Null
+          # الإصدار 26 ما فيه opengl32.dll، فنستخدم أحدث إصدار 25.x
+          $tag = (gh release list --repo pal1000/mesa-dist-win --limit 100 --json tagName --jq '.[].tagName' | Where-Object { $_ -match '^v?25\.' } | Select-Object -First 1)
+          if (-not $tag) { Write-Error "No Mesa 25.x release found"; exit 1 }
+          Write-Host "Using Mesa release: $tag"
+          gh release download $tag --repo pal1000/mesa-dist-win --pattern "*release-msvc.7z" --dir C:\Mesa\dl --clobber
+          $z = Get-ChildItem C:\Mesa\dl -Filter *.7z | Select-Object -First 1
+          if (-not $z) { Write-Error "Mesa download failed"; exit 1 }
+          Write-Host "Mesa archive: $($z.Name)"
+          $sz = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sz) { $sz = "C:\Program Files\7-Zip\7z.exe" }
+          Write-Host "Using 7z: $sz"
+          & $sz x $z.FullName "-oC:\Mesa\x" -y | Select-Object -Last 6 | Write-Host
+          Write-Host "=== Mesa DLL files found ==="
+          $all = Get-ChildItem C:\Mesa\x -Recurse -File -Filter *.dll -ErrorAction SilentlyContinue
+          $all | ForEach-Object { Write-Host ("{0}  ({1} MB)" -f $_.FullName, [math]::Round($_.Length/1MB,1)) }
+          $cand = $all | Where-Object { $_.Name -in 'opengl32.dll','libgallium_wgl.dll' }
+          $x64 = $cand | Where-Object { $_.FullName -match '[\\/]x64[\\/]' }
+          $pick = if ($x64) { $x64 } else { $cand }
+          $dir = ($pick | Select-Object -First 1).DirectoryName
+          if (-not $dir) { Write-Error "Mesa DLLs not found - see file list above"; exit 1 }
+          Write-Host "Using Mesa folder: $dir"
+          New-Item -ItemType Directory C:\Mesa\x64 -Force | Out-Null
+          Copy-Item "$dir\*.dll" C:\Mesa\x64 -Force
+          Get-ChildItem C:\Mesa\x64 | Format-Table Name, Length | Out-String | Write-Host
+          # إجبار Mesa على استخدام المعالج (llvmpipe) بدل كرت الشاشة
+          [Environment]::SetEnvironmentVariable('GALLIUM_DRIVER', 'llvmpipe', 'Machine')
+          Write-Host "Mesa ready"
+
+      - name: Install SKlauncher
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          SK_URL: ${{ secrets.SK_URL }}
+        run: |
+          $f = "$env:TEMP\SKlauncher-setup.exe"
+          $ok = $false
+
+          # 0) رابط مباشر تحدده أنت (Secret باسم SK_URL) إن وُجد
+          if ($env:SK_URL) {
+              try {
+                  Invoke-WebRequest $env:SK_URL -OutFile $f -UseBasicParsing -ErrorAction Stop
+                  if ((Get-Item $f).Length -gt 1MB) { $ok = $true; Write-Host "Installer from SK_URL" }
+              } catch { Write-Host "SK_URL failed: $($_.Exception.Message)" }
+          }
+
+          # 1) من GitHub Releases (إن وُجد)
+          Remove-Item "$env:TEMP\sk" -Recurse -Force -ErrorAction SilentlyContinue
+          gh release download --repo sklauncher/installer --pattern "*.exe" --dir "$env:TEMP\sk" --clobber 2>&1 | Write-Host
+          $g = Get-ChildItem "$env:TEMP\sk" -Filter *.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($g) { Copy-Item $g.FullName $f -Force; $ok = $true; Write-Host "Installer from GitHub release: $($g.Name)" }
+
+          # 2) صفحة SKlauncher الجديدة (next) ثم الصفحة القديمة
+          $bases = @(
+              "https://next.skmedix.pl/thank-you?platform=windows&target=windows&channel=beta",
+              "https://skmedix.pl/downloads"
+          )
+          foreach ($base in $bases) {
+              if ($ok) { break }
+              Write-Host "=== $base ==="
+              try { $resp = Invoke-WebRequest $base -UseBasicParsing } catch { Write-Host "Page failed: $($_.Exception.Message)"; continue }
+              $all = @($resp.Links.href | Where-Object { $_ } | Select-Object -Unique)
+              # روابط التحميل غالبا داخل الجافاسكربت: نفحص نص الصفحة وملفات JS المرتبطة بها
+              $texts = @($resp.Content)
+              foreach ($m in [regex]::Matches($resp.Content, '<script[^>]+src="([^"]+)"')) {
+                  try { $texts += (Invoke-WebRequest ([Uri]::new([Uri]$base, $m.Groups[1].Value).AbsoluteUri) -UseBasicParsing).Content } catch {}
+              }
+              $embedded = @($texts | ForEach-Object {
+                  [regex]::Matches($_, '(?:https?:)?//[^\s<>"\x27\\]+\.(?:exe|msi|jar)|(?<=["\x27])/[^\s<>"\x27\\]+\.(?:exe|msi|jar)|https?://[^\s<>"\x27\\]*download[^\s<>"\x27\\]*')
+              } | ForEach-Object { $_.Value } | Select-Object -Unique)
+              Write-Host "Embedded links ($($embedded.Count)):"; $embedded | ForEach-Object { Write-Host "  $_" }
+              $all = @($embedded) + $all
+              Write-Host "All links ($($all.Count)):"; $all | ForEach-Object { Write-Host "  $_" }
+              $cands = $all | Where-Object { $_ -match 'setup|\.exe|download|windows|win' }
+              foreach ($c in $cands) {
+                  $url = [Uri]::new([Uri]$base, $c).AbsoluteUri
+                  try {
+                      Invoke-WebRequest $url -OutFile $f -UseBasicParsing -ErrorAction Stop
+                      $fs = [IO.File]::OpenRead($f); $b = New-Object byte[] 2; $null = $fs.Read($b, 0, 2); $fs.Close()
+                      if ($b[0] -eq 0x4D -and $b[1] -eq 0x5A -and (Get-Item $f).Length -gt 1MB) { Write-Host "Installer found: $url"; $ok = $true; break }
+                  } catch { Write-Host "Skipped: $url" }
+              }
+          }
+
+          # 3) المتصفح (Chrome بدون واجهة): يفتح الصفحة فيبدأ التحميل التلقائي مثلما يحدث عندك
+          if (-not $ok) {
+              $chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+              if (Test-Path $chrome) {
+                  $ud = "$env:TEMP\chrome-dl"; $dl = "$env:TEMP\skdl"
+                  Remove-Item $ud, $dl -Recurse -Force -ErrorAction SilentlyContinue
+                  New-Item -ItemType Directory "$ud\Default", $dl -Force | Out-Null
+                  $prefs = @{ download = @{ default_directory = $dl; prompt_for_download = $false } } | ConvertTo-Json -Depth 5
+                  Set-Content "$ud\Default\Preferences" $prefs -Encoding ASCII
+                  $page = $bases[0]
+                  $cp = Start-Process $chrome -ArgumentList "--headless=new", "--disable-gpu", "--no-sandbox", "--user-data-dir=`"$ud`"", "`"$page`"" -PassThru
+                  $e = $null
+                  for ($i = 0; $i -lt 60; $i++) {
+                      Start-Sleep -Seconds 2
+                      $e = Get-ChildItem $dl -Filter *.exe -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 1MB } | Select-Object -First 1
+                      if ($e -and -not (Get-ChildItem $dl -Filter *.crdownload -ErrorAction SilentlyContinue)) { break }
+                  }
+                  Get-Process chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                  Get-ChildItem $dl -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  downloaded: $($_.Name) ($([math]::Round($_.Length/1MB,1)) MB)" }
+                  if ($e) { Copy-Item $e.FullName $f -Force; $ok = $true; Write-Host "Installer via headless Chrome: $($e.Name)" }
+              } else { Write-Host "Chrome not found for headless download" }
+          }
+
+          # 4) Playwright + Chrome الحقيقي (يتعامل مع الجافاسكربت والتحميل التلقائي)
+          if (-not $ok) {
+              try {
+                  $pw = "$env:TEMP\pw"; New-Item -ItemType Directory $pw -Force | Out-Null
+                  Push-Location $pw
+                  $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
+                  if (-not (Test-Path package.json)) { npm init -y 2>&1 | Out-Null }
+                  npm install playwright --no-audit --no-fund 2>&1 | Select-Object -Last 3 | Write-Host
+                  @'
+          const { chromium } = require('playwright');
+          (async () => {
+            const out = process.argv[2], url = process.argv[3];
+            const b = await chromium.launch({ channel: 'chrome', headless: true });
+            const ctx = await b.newContext({ acceptDownloads: true });
+            const p = await ctx.newPage();
+            let done = false;
+            p.on('download', async d => { console.log('download: ' + d.suggestedFilename()); try { await d.saveAs(out); done = true; } catch (e) { console.log('save: ' + e.message); } });
+            p.on('response', r => { const ct = r.headers()['content-type'] || ''; if (/\.exe(\?|$)/i.test(r.url()) || /octet-stream|msdownload/.test(ct)) console.log('resp: ' + r.url()); });
+            try { await p.goto(url, { waitUntil: 'load', timeout: 60000 }); } catch (e) { console.log('goto: ' + e.message.split('\n')[0]); }
+            for (let i = 0; i < 20 && !done; i++) await p.waitForTimeout(1000);
+            if (!done) {
+              try { await p.getByText(/download|تحميل/i).first().click({ timeout: 5000 }); } catch (e) { console.log('click: ' + e.message.split('\n')[0]); }
+              for (let i = 0; i < 60 && !done; i++) await p.waitForTimeout(1000);
+            }
+            console.log('links: ' + (await p.$$eval('a', as => as.map(a => a.href).slice(0, 40))).join(' | '));
+            await b.close();
+          })().catch(e => { console.log('pw error: ' + e.message.split('\n')[0]); process.exit(0); });
+          '@ | Set-Content "$pw\dl.js" -Encoding UTF8
+                  node "$pw\dl.js" $f $bases[0] 2>&1 | Write-Host
+                  Pop-Location
+                  if ((Test-Path $f) -and (Get-Item $f).Length -gt 1MB) { $ok = $true; Write-Host "Installer via Playwright" }
+              } catch { Write-Host "Playwright step failed: $($_.Exception.Message)" }
+          }
+
+          if (-not $ok) { Write-Error "No installer found - set secret SK_URL with the direct link"; exit 1 }
+          $proc = Start-Process $f -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS' -PassThru
+          if (-not $proc.WaitForExit(300000)) { $proc.Kill(); Write-Host "Installer timed out (killed)" }
+          Write-Host "SKlauncher installer finished"
+
+      - name: Install Blockbench (portable from GitHub releases)
+        continue-on-error: true
+        run: |
+          Remove-Item "$env:TEMP\bb" -Recurse -Force -ErrorAction SilentlyContinue
+          gh release download --repo JannisX11/blockbench --pattern "Blockbench_*_portable.exe" --dir "$env:TEMP\bb" --clobber 2>&1 | Write-Host
+          $p = Get-ChildItem "$env:TEMP\bb" -Filter *portable.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $p) { Write-Error "Blockbench portable not found in latest release"; exit 1 }
+          Write-Host "Blockbench: $($p.Name)"
+          New-Item -ItemType Directory "C:\Program Files\Blockbench" -Force | Out-Null
+          Copy-Item $p.FullName "C:\Program Files\Blockbench\Blockbench.exe" -Force
+          $ws = New-Object -ComObject WScript.Shell
+          $l = $ws.CreateShortcut("C:\Users\Public\Desktop\Blockbench.lnk")
+          $l.TargetPath = "C:\Program Files\Blockbench\Blockbench.exe"
+          $l.Save()
+          Write-Host "Blockbench ready (shortcut on desktop)"
+
+      - name: Install rclone (Google Drive)
+        if: env.USE_DRIVE == '1'
+        continue-on-error: true
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          choco install rclone -y --no-progress
+          $d = "$env:APPDATA\rclone"
+          New-Item -ItemType Directory $d -Force | Out-Null
+          [IO.File]::WriteAllText("$d\rclone.conf", $env:RCLONE_CONF, (New-Object Text.UTF8Encoding($false)))
+          rclone about gdrive: 2>&1 | Write-Host
+
+      - name: Prepare backup script
+        run: |
+          @'
+          if (-not (Test-Path "$env:RUNNER_TEMP\restore_ok")) { Write-Host "Restore not completed - backup skipped to protect old data"; exit 0 }
+          $zip = "$env:RUNNER_TEMP\backup.zip"
+          Remove-Item $zip -Force -ErrorAction SilentlyContinue
+          $src = "C:\Users\Renexa"
+          $stage = "$env:RUNNER_TEMP\stage"
+          Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory $stage | Out-Null
+
+          $folders = @("Desktop","Documents","Downloads","Pictures","Videos","Music") +
+                     ($env:APP_DATA_FOLDERS -split ',' | Where-Object { $_ })
+          foreach ($f in $folders) {
+              if (Test-Path "$src\$f") {
+                  # أسماء الكاش (Cache, Temp...) نستثنيها فقط داخل AppData، حتى لا نكسر مجلدات المشاريع و node_modules
+                  $xd = @('Library')
+                  if ($f -like 'AppData*') {
+                      $xd += @('Cache', 'Code Cache', 'GPUCache', 'Crashpad', 'Service Worker', 'Component_CRX_Cache', 'CachedData', 'DawnCache', 'GrShaderCache', 'ShaderCache', 'Temp', 'Microsoft',
+                               "$src\AppData\Roaming\.minecraft\assets", "$src\AppData\Roaming\.minecraft\libraries", "$src\AppData\Roaming\.minecraft\runtime")
+                  }
+                  robocopy "$src\$f" "$stage\$f" /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NP /XD @xd `
+                    /XF opengl32.dll libgallium_wgl.dll libglapi.dll desktop.ini | Out-Null
+                  $sz = (Get-ChildItem "$stage\$f" -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+                  Write-Host ("  {0}: {1} MB" -f $f, [math]::Round($sz / 1MB, 1))
+              }
+          }
+          $global:LASTEXITCODE = 0
+          if (-not (Get-ChildItem $stage -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1)) { Write-Host "Nothing to back up - skipped"; exit 0 }
+
+          # إذا تجاوز الحجم الحد: نتخطى "الوحدات" الأثقل كاملة (تطبيق / مجلد / ملف) ونحفظ الباقي الخفيف
+          $limitMB = $(if ($env:USE_DRIVE -eq '1') { 10000 } else { 2000 })
+          $expand = @('.minecraft', 'extensions')   # هذه المجلدات تُقسَّم لوحدات أصغر (عوالم، إضافات...)
+          function Get-Units($path) {
+              foreach ($c in Get-ChildItem $path -Force -ErrorAction SilentlyContinue) {
+                  if ($c.PSIsContainer -and ($expand -contains $c.Name)) { Get-Units $c.FullName } else { $c }
+              }
+          }
+          $units = foreach ($f in $folders) { if (Test-Path "$stage\$f") { Get-Units "$stage\$f" } }
+          $sized = @($units | ForEach-Object {
+              $sz = if ($_.PSIsContainer) { (Get-ChildItem $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum } else { $_.Length }
+              [pscustomobject]@{ Path = $_.FullName; Size = [int64]$sz }
+          })
+          $total = ($sized | Measure-Object Size -Sum).Sum / 1MB
+          Write-Host "Script version: v6 - Google Drive single file"
+          Write-Host ("Total to back up: {0} MB (limit {1} MB)" -f [math]::Round($total, 1), $limitMB)
+          foreach ($u in ($sized | Sort-Object Size -Descending)) {
+              if ($total -le $limitMB) { break }
+              Write-Host ("Too heavy - NOT backed up: {0} ({1} MB)" -f $u.Path.Substring($stage.Length), [math]::Round($u.Size / 1MB))
+              Remove-Item $u.Path -Recurse -Force -ErrorAction SilentlyContinue
+              $total -= $u.Size / 1MB
+          }
+
+          # إعدادات الجهاز مخزنة في الريجستري (الوضع الليلي، الخلفية، دبابيس شريط المهام...)، نصدّرها مع النسخة
+          try {
+              $sid = (Get-LocalUser -Name Renexa).SID.Value
+              if (Test-Path "Registry::HKEY_USERS\$sid") {
+                  $keys = @(
+                      'Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband',
+                      'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced',
+                      'Software\Microsoft\Windows\CurrentVersion\Explorer\Accent',
+                      'Software\Microsoft\Windows\CurrentVersion\Themes',
+                      'Software\Microsoft\Windows\DWM',
+                      'Control Panel\Desktop',
+                      'Control Panel\Colors',
+                      'Control Panel\Cursors',
+                      'Control Panel\Mouse',
+                      'Control Panel\Keyboard',
+                      'Control Panel\Accessibility'
+                  )
+                  $i = 0
+                  foreach ($k in $keys) {
+                      $i++
+                      reg export "HKU\$sid\$k" "$stage\userreg_$i.reg" /y 2>$null | Out-Null
+                  }
+              }
+          } catch { Write-Host "Settings export skipped: $($_.Exception.Message)" }
+          # نحفظ نسخة من صورة الخلفية الحالية داخل Pictures (لأن ملف الخلفية الأصلي قد يكون في مكان غير محفوظ)
+          try {
+              $sid2 = (Get-LocalUser -Name Renexa).SID.Value
+              $wp = (Get-ItemProperty "Registry::HKEY_USERS\$sid2\Control Panel\Desktop" -ErrorAction Stop).Wallpaper
+              if ($wp -and (Test-Path $wp)) {
+                  $ext = [IO.Path]::GetExtension($wp); if (-not $ext) { $ext = '.jpg' }
+                  New-Item -ItemType Directory "$stage\Pictures" -Force | Out-Null
+                  Get-ChildItem "$stage\Pictures\wallpaper_saved.*" -ErrorAction SilentlyContinue | Remove-Item -Force
+                  Copy-Item $wp "$stage\Pictures\wallpaper_saved$ext" -Force
+                  Write-Host "Wallpaper saved: $wp"
+              }
+          } catch { Write-Host "Wallpaper copy skipped: $($_.Exception.Message)" }
+          $global:LASTEXITCODE = 0
+
+          tar -a -c -f $zip -C $stage .
+          $global:LASTEXITCODE = 0
+          if (-not (Test-Path $zip)) { Write-Host "No zip created"; exit 0 }
+
+          $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+          $maxMB = $(if ($env:USE_DRIVE -eq '1') { 12000 } else { 2040 })
+          if ($mb -gt $maxMB) { Write-Host "Backup is $mb MB (limit $maxMB MB) - skipped"; exit 0 }
+
+          if ($env:USE_DRIVE -eq '1') {
+              # نرفع نسخة جديدة أولا، وبعدها نستبدل القديمة (حتى لا نخسر القديمة لو فشل الرفع)
+              # رفع بهدوء مع إعادة محاولة بانتظار متزايد (الخطأ 429 يعني أن Google يطلب التمهل)
+              $okUp = $false
+              for ($try = 1; $try -le 5 -and -not $okUp; $try++) {
+                  Write-Host "Drive upload attempt $try/5"
+                  rclone copyto $zip "gdrive:renexa-backup/backup_new.zip" --drive-chunk-size 64M --tpslimit 3 --bwlimit 12M --retries 1 --low-level-retries 10 --retries-sleep 20s --timeout 120s --contimeout 30s --max-duration 40m --cutoff-mode hard --stats 60s --stats-one-line -v 2>&1 | ForEach-Object { $l = $_.ToString(); if ($l.Length -gt 200) { $l = $l.Substring(0, 200) }; Write-Host $l }
+                  if ($LASTEXITCODE -eq 0) { $okUp = $true } else { Write-Host "Attempt $try failed - waiting $($try * 60)s"; Start-Sleep -Seconds ($try * 60) }
+              }
+              if (-not $okUp) { rclone deletefile "gdrive:renexa-backup/backup_new.zip" --drive-use-trash=false 2>$null; Write-Host "Drive upload FAILED - old backup kept"; exit 0 }
+              rclone deletefile "gdrive:renexa-backup/backup.zip" --drive-use-trash=false 2>$null
+              rclone moveto "gdrive:renexa-backup/backup_new.zip" "gdrive:renexa-backup/backup.zip"
+              Write-Host "Backup uploaded ($mb MB) to Google Drive"
+              exit 0
+          }
+
+          $env:GH_TOKEN = $env:DATA_TOKEN
+          gh release view data --repo $env:DATA_REPO *> $null
+          if ($LASTEXITCODE -ne 0) {
+              # المشروع الفارغ يحتاج commit واحد قبل إنشاء release
+              $d = "$env:RUNNER_TEMP\datarepo"
+              Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue
+              New-Item -ItemType Directory $d | Out-Null
+              Push-Location $d
+              "renexa data" | Set-Content README.md
+              git init -q
+              git config user.name "rdp-bot"
+              git config user.email "rdp-bot@users.noreply.github.com"
+              git checkout -q -b rdp-data
+              git add README.md
+              git commit -q -m init
+              git remote add origin "https://x-access-token:$($env:DATA_TOKEN)@github.com/$($env:DATA_REPO).git"
+              git push -q --force origin rdp-data
+              Pop-Location
+              gh release create data --repo $env:DATA_REPO --target rdp-data --title data --notes "backup storage"
+          }
+          gh release upload data $zip --repo $env:DATA_REPO --clobber
+          if ($LASTEXITCODE -ne 0) { Write-Host "GitHub upload FAILED - old backup kept"; exit 0 }
+          Write-Host "Backup uploaded ($mb MB) to release data"
+          '@ | Set-Content -Path "$env:RUNNER_TEMP\backup.ps1" -Encoding UTF8
+
+      - name: Maintain Connection + Watch RDP User
+        id: keep
+        timeout-minutes: 290
+        continue-on-error: true
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: Renexa"
+          Write-Host "Password: the value of secret RDP_PASSWORD"
+          Write-Host "==================`n"
+
+          # مراقب Mesa: ينسخ ملفات OpenGL الوهمية بجانب كل javaw.exe (Minecraft و Java) كل 20 ثانية
+          Start-Job -ScriptBlock {
+              $src = "C:\Mesa\x64"
+              $files = "opengl32.dll", "libgallium_wgl.dll", "libglapi.dll"
+              while ($true) {
+                  if (Test-Path "$src\opengl32.dll") {
+                      $found = @()
+                      $roots = @(
+                          "C:\Users\Renexa\AppData\Roaming\.minecraft\runtime",
+                          "C:\Program Files (x86)\Minecraft Launcher\runtime",
+                          "C:\Program Files\Minecraft Launcher\runtime",
+                          "C:\Users\Renexa\AppData\Local\Packages\Microsoft.4297127D64EC6_8wekyb3d8bbwe",
+                          "C:\Program Files\Eclipse Adoptium",
+                          "C:\Program Files\Blender Foundation",
+                          "C:\Users\Renexa\AppData\Roaming\.minecraft",
+                          "C:\Users\Renexa\AppData\Roaming\SKlauncher",
+                          "C:\Users\Renexa\AppData\Local\Programs\SKlauncher",
+                          "C:\Program Files\SKlauncher",
+                          "C:\Program Files (x86)\SKlauncher"
+                      )
+                      foreach ($r in $roots) {
+                          if (Test-Path $r) { $found += Get-ChildItem $r -Recurse -File -Include javaw.exe,java.exe,blender.exe -ErrorAction SilentlyContinue }
+                      }
+                      $found.FullName | Set-Content "C:\Users\Public\mesa-found.txt"
+                      # (Adoptium صار ضمن القائمة أعلاه)
+                      foreach ($j in $found) {
+                          foreach ($f in $files) {
+                              $t = Join-Path $j.DirectoryName $f
+                              if ((Test-Path "$src\$f") -and -not (Test-Path $t)) { Copy-Item "$src\$f" $t -Force -ErrorAction SilentlyContinue }
+                          }
+                      }
+                  }
+                  Start-Sleep -Seconds 20
+              }
+          } | Out-Null
+
+          $rdpProfile = "C:\Users\Renexa"
+          $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+          $downloadPath = "$startupPath\Downloads.bat"
+
+          while ($true) {
+              if (Test-Path $rdpProfile) {
+                  try {
+                      # استعادة البيانات المحفوظة من المشروع الخاص
+                      $r = "$env:RUNNER_TEMP\restore"
+                      New-Item -ItemType Directory $r -Force | Out-Null
+                      $restored = $false
+                      if ($env:USE_DRIVE -eq '1') {
+                          $list = rclone lsf "gdrive:renexa-backup" 2>$null
+                          $rc = $LASTEXITCODE
+                          if ($rc -eq 0 -and "$list" -match 'backup.zip') {
+                              rclone copyto "gdrive:renexa-backup/backup.zip" "$r\backup.zip" --retries 3
+                              if (Test-Path "$r\backup.zip") {
+                                  tar -xf "$r\backup.zip" -C $rdpProfile
+                                  Write-Host "Data restored from Google Drive"
+                                  "ok" | Set-Content "$env:RUNNER_TEMP\restore_ok"
+                              } else {
+                                  Write-Host "Restore FAILED (Drive) - backups disabled this session to protect old data"
+                              }
+                              $restored = $true
+                          } elseif ($rc -ne 0 -and $rc -ne 3) {
+                              Write-Host "Could not reach Google Drive - backups disabled this session"
+                              $restored = $true
+                          } else {
+                              Write-Host "No backup on Drive yet - trying old GitHub backup (migration)"
+                          }
+                      }
+                      if (-not $restored) {
+                          $env:GH_TOKEN = $env:DATA_TOKEN
+                          gh release view data --repo $env:DATA_REPO *> $null
+                          if ($LASTEXITCODE -ne 0) {
+                              Write-Host "No previous backup found (first run)"
+                              "ok" | Set-Content "$env:RUNNER_TEMP\restore_ok"
+                          } else {
+                              gh release download data --repo $env:DATA_REPO --pattern backup.zip --dir $r --clobber 2>$null
+                              if (Test-Path "$r\backup.zip") {
+                                  tar -xf "$r\backup.zip" -C $rdpProfile
+                                  Write-Host "Data restored from private repo"
+                                  "ok" | Set-Content "$env:RUNNER_TEMP\restore_ok"
+                              } else {
+                                  Write-Host "Restore FAILED - backups disabled this session to protect old data"
+                              }
+                          }
+                      }
+
+                      # استعادة إعدادات الجهاز (الوضع الليلي، الخلفية، دبابيس شريط المهام وStart) ثم إعادة تشغيل Explorer
+                      try {
+                          $sid = (Get-LocalUser -Name Renexa).SID.Value
+                          $regs = @(Get-ChildItem "$rdpProfile\userreg_*.reg", "$rdpProfile\taskband.reg" -ErrorAction SilentlyContinue)
+                          if ($regs.Count -gt 0 -and (Test-Path "Registry::HKEY_USERS\$sid")) {
+                              foreach ($rf in $regs) {
+                                  $txt = [IO.File]::ReadAllText($rf.FullName)
+                                  $txt = $txt -replace 'HKEY_USERS\\S-1-5-21-[0-9-]+', "HKEY_USERS\$sid"
+                                  $txt = $txt -replace '(?i)Users\\\\RDP\\\\', 'Users\\Renexa\\'
+                                  $fixed = "$env:RUNNER_TEMP\fixed_$($rf.Name)"
+                                  [IO.File]::WriteAllText($fixed, $txt, [Text.Encoding]::Unicode)
+                                  reg import $fixed 2>&1 | Out-Null
+                                  Remove-Item $rf.FullName -Force -ErrorAction SilentlyContinue
+                              }
+                              Get-Process explorer, StartMenuExperienceHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                              Write-Host "PC settings restored ($($regs.Count) registry files)"
+                          }
+                      } catch { Write-Host "Settings restore skipped: $($_.Exception.Message)" }
+                      $global:LASTEXITCODE = 0
+
+                      # مجلد Apps يُخزَّن فعليا على D: (اختصار junction) حتى لا يمتلئ C:
+                      New-Item -ItemType Directory "D:\Apps" -Force | Out-Null
+                      $appsLink = "$rdpProfile\Apps"
+                      $isLink = (Test-Path $appsLink) -and ((Get-Item $appsLink -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+                      if ((Test-Path $appsLink) -and -not $isLink) {
+                          robocopy $appsLink "D:\Apps" /E /MOVE /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+                          $global:LASTEXITCODE = 0
+                          Remove-Item $appsLink -Recurse -Force -ErrorAction SilentlyContinue
+                      }
+                      if (-not (Test-Path $appsLink)) { cmd /c mklink /J "$appsLink" "D:\Apps" | Out-Null }
+                      Get-PSDrive C, D | Format-Table Name, @{n="FreeGB";e={[math]::Round($_.Free/1GB,1)}}, @{n="UsedGB";e={[math]::Round($_.Used/1GB,1)}} | Out-String | Write-Host
+
+                      # تثبيت التطبيقات تلقائيا داخل حساب RDP (إذا لم تكن موجودة)
+                      $lines = @(
+                        'if (Test-Path "C:\Users\Public\apps_done.flag") { exit }',
+                        'Start-Transcript -Path "C:\Users\Public\apps.log" -Force | Out-Null',
+                        '$dl = "$env:TEMP\appdl"; New-Item -ItemType Directory $dl -Force | Out-Null',
+                        'function Get-App($url, $name) { try { Invoke-WebRequest $url -OutFile "$dl\$name" -UseBasicParsing; return "$dl\$name" } catch { Write-Host "Download failed: $name"; return $null } }',
+                        '$sj = "$env:APPDATA\discord\settings.json"; if (Test-Path $sj) { try { $j = Get-Content $sj -Raw | ConvertFrom-Json; $j | Add-Member -NotePropertyName START_MINIMIZED -NotePropertyValue $false -Force; $j | ConvertTo-Json -Depth 10 | Set-Content $sj -Encoding UTF8 } catch {} }',
+                        'Remove-Item "$env:LOCALAPPDATA\Discord" -Recurse -Force -ErrorAction SilentlyContinue',
+                        '$f = Get-App "https://discord.com/api/download?platform=win" "DiscordSetup.exe"; if ($f) { Start-Process $f -ArgumentList "-s" -Wait }',
+                        '$t = 0; while (-not (Get-ChildItem "$env:LOCALAPPDATA\Discord\app-*\Discord.exe" -ErrorAction SilentlyContinue) -and $t -lt 36) { Start-Sleep -Seconds 5; $t++ }',
+                        'Write-Host ("Discord installed: " + [bool](Get-ChildItem "$env:LOCALAPPDATA\Discord\app-*\Discord.exe" -ErrorAction SilentlyContinue))',
+                        'if (Test-Path "$env:LOCALAPPDATA\Discord\Update.exe") { $ws = New-Object -ComObject WScript.Shell; $l = $ws.CreateShortcut("$env:USERPROFILE\Desktop\Discord.lnk"); $l.TargetPath = "$env:LOCALAPPDATA\Discord\Update.exe"; $l.Arguments = "--processStart Discord.exe"; $l.Save() }',
+                        'if (-not (Test-Path "$env:APPDATA\Spotify\Spotify.exe")) { $f = Get-App "https://download.scdn.co/SpotifySetup.exe" "SpotifySetup.exe"; if ($f) { Start-Process $f -ArgumentList "/silent" -Wait } }',
+                        'Set-Content -Path "$env:USERPROFILE\Desktop\Claude.url" -Value "[InternetShortcut]`nURL=https://claude.ai"',
+                        'Set-Content -Path "$env:USERPROFILE\Desktop\WhatsApp Web.url" -Value "[InternetShortcut]`nURL=https://web.whatsapp.com"',
+                        '$w = Get-ChildItem "$env:USERPROFILE\Pictures\wallpaper_saved.*" -ErrorAction SilentlyContinue | Select-Object -First 1; if ($w) { reg add "HKCU\Control Panel\Desktop" /v Wallpaper /t REG_SZ /d $w.FullName /f | Out-Null; 1..3 | ForEach-Object { rundll32.exe user32.dll,UpdatePerUserSystemParameters 1, True; Start-Sleep -Seconds 3 } }',
+                        'rundll32.exe user32.dll,UpdatePerUserSystemParameters 1, True',
+                        'New-Item -ItemType File "C:\Users\Public\apps_done.flag" -Force | Out-Null',
+                        '$up = [Environment]::GetEnvironmentVariable("Path", "User"); if ($up -notlike "*\npm*") { [Environment]::SetEnvironmentVariable("Path", "$up;$env:APPDATA\npm", "User") }',
+                        'Write-Host "apps done"'
+                      )
+                      $lines | Set-Content -Path "C:\Users\Public\apps.ps1" -Encoding UTF8
+                      # يشتغل تلقائيا عند دخولك بـ RDP (داخل جلستك الحقيقية) بدل تشغيله من الخلفية
+                      if (-not (Test-Path $startupPath)) { New-Item -ItemType Directory -Path $startupPath -Force | Out-Null }
+                      Set-Content -Path "$startupPath\apps.cmd" -Encoding ASCII `
+                        -Value 'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Users\Public\apps.ps1'
+                      Write-Host "App installer will run when RDP user logs in"
+
+                      if (-not (Test-Path $startupPath)) {
+                          New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
+                      }
+
+                      Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
+                      Write-Host "Downloads.bat copied to $downloadPath"
+
+                      cmd /c $downloadPath
+                      Write-Host "Downloads.bat executed successfully"
+                      break
+                  }
+                  catch {
+                      Write-Host "Error: $($_.Exception.Message)"
+                      break
+                  }
+              }
+              else {
+                  Write-Host "[$(Get-Date)] Waiting for RDP profile to be created..."
+                  Start-Sleep -Seconds 30
+              }
+          }
+
+          # Keep runner alive + نسخ احتياطي كل 30 دقيقة
+          $n = 0
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active"
+              Start-Sleep -Seconds 300
+              $n++
+              if ($n % 6 -eq 0) { & "$env:RUNNER_TEMP\backup.ps1" }
+          }
+
+      - name: Final backup
+        if: always() && steps.keep.conclusion != 'skipped'
+        timeout-minutes: 55
+        run: |
+          # نغلق المتصفحات أولا حتى تُنسخ ملفاتها كاملة (الملفات المفتوحة قد تُتخطى)
+          Get-Process msedge, chrome, firefox -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+          if (Test-Path "$env:RUNNER_TEMP\backup.ps1") { & "$env:RUNNER_TEMP\backup.ps1" }
+
+      - name: Tailscale logout (يحرّر الاسم للجلسة القادمة)
+        if: always() && steps.keep.conclusion != 'skipped'
+        continue-on-error: true
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" logout 2>&1 | Write-Host
+
+      - name: Restart workflow (new session)
+        if: ${{ !cancelled() && steps.keep.conclusion != 'skipped' }}
+        run: |
+          $wf = (($env:GITHUB_WORKFLOW_REF -split '/\.github/workflows/')[1] -split '@')[0]
+          Write-Host "Restarting $wf"
+          gh workflow run $wf --ref ${{ github.ref_name }}
